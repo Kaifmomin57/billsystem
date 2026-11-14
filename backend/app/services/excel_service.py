@@ -112,15 +112,27 @@ def build_daily_by_customer(report_data: Union[Dict[str, Any], List[Dict]], repo
                 "payment_status": status,
             })
         totals = {
-            "total_sales": sum(c["total_sale"] for c in customers),
-            "total_received": sum(c["amount_paid"] for c in customers),
-            "total_pending": sum(c["balance_due"] for c in customers),
-            "total_bills": sum(c["bills_count"] for c in customers),
+            "total_sales": sum(float(c.get("total_sales") if c.get("total_sales") is not None else (c.get("total_sale") or 0)) for c in customers),
+            "total_received": sum(float(c.get("total_received") if c.get("total_received") is not None else (c.get("amount_paid") or 0)) for c in customers),
+            "total_pending": sum(float(c.get("total_pending") if c.get("total_pending") is not None else (c.get("balance_due") or 0)) for c in customers),
+            "total_bills": sum(c.get("bills_count", 1) for c in customers),
         }
 
-    grand_sale = float(totals.get("total_sales") or sum(float(c.get("total_sale") or 0) for c in customers))
-    grand_received = float(totals.get("total_received") or sum(float(c.get("amount_paid") or 0) for c in customers))
-    grand_pending = float(totals.get("total_pending") or sum(float(c.get("balance_due") or 0) for c in customers))
+    grand_sale = float(
+        totals.get("total_sales")
+        if totals.get("total_sales") is not None
+        else (totals.get("total_sale") or sum(float(c.get("total_sales") if c.get("total_sales") is not None else (c.get("total_sale") or 0)) for c in customers))
+    )
+    grand_received = float(
+        totals.get("total_received")
+        if totals.get("total_received") is not None
+        else (totals.get("amount_paid") or sum(float(c.get("total_received") if c.get("total_received") is not None else (c.get("amount_paid") or 0)) for c in customers))
+    )
+    grand_pending = float(
+        totals.get("total_pending")
+        if totals.get("total_pending") is not None
+        else (totals.get("balance_due") or sum(float(c.get("total_pending") if c.get("total_pending") is not None else (c.get("balance_due") or 0)) for c in customers))
+    )
     collection_rate = (grand_received / grand_sale * 100) if grand_sale > 0 else 0.0
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -162,11 +174,11 @@ def build_daily_by_customer(report_data: Union[Dict[str, Any], List[Dict]], repo
     current_row = 7
     for idx, c in enumerate(customers, 1):
         fill = EVEN_FILL if current_row % 2 == 0 else ODD_FILL
-        c_sale = float(c.get("total_sale") or 0)
-        c_paid = float(c.get("amount_paid") or 0)
-        c_due = float(c.get("balance_due") or 0)
+        c_sale = float(c.get("total_sales") if c.get("total_sales") is not None else (c.get("total_sale") or 0))
+        c_paid = float(c.get("total_received") if c.get("total_received") is not None else (c.get("amount_paid") or 0))
+        c_due = float(c.get("total_pending") if c.get("total_pending") is not None else (c.get("balance_due") or 0))
         pl = c.get("profit_loss")
-        status = (c.get("payment_status") or "unpaid").lower()
+        status = (c.get("payment_status") or ("paid" if c_sale > 0 and c_due <= 0.001 else "partial" if c_paid > 0 else "unpaid")).lower()
 
         ws1.cell(row=current_row, column=1, value=idx).alignment = CENTER
         ws1.cell(row=current_row, column=2, value=c.get("customer_name") or "—").alignment = LEFT
@@ -297,9 +309,9 @@ def build_daily_by_customer(report_data: Union[Dict[str, Any], List[Dict]], repo
             seen_bills_sub.clear()
 
         # Track bill financial totals once per bill
-        t_bill = row.get("total_bill_amount")
-        a_paid = row.get("amount_paid")
-        b_due = row.get("balance_due")
+        t_bill = row.get("total_bill_amount") if row.get("total_bill_amount") is not None else (row.get("total_sales") if row.get("total_sales") is not None else row.get("total_amount"))
+        a_paid = row.get("amount_paid") if row.get("amount_paid") is not None else row.get("total_received")
+        b_due = row.get("balance_due") if row.get("balance_due") is not None else row.get("total_pending")
         is_first_item = row.get("is_first_item", True)
 
         if b_no and b_no not in seen_bills_sub:
@@ -412,10 +424,22 @@ def build_daily_by_product(report_data: Union[Dict[str, Any], List[Dict]], repor
             "total_qty": sum(float(p.get("total_qty") or 0) for p in products),
         }
 
-    grand_sale = float(totals.get("total_sales") or sum(float(p.get("total_amount") or 0) for p in products))
-    grand_received = float(totals.get("total_received") or sum(float(p.get("amount_paid") or 0) for p in products))
-    grand_pending = float(totals.get("total_pending") or sum(float(p.get("balance_due") or 0) for p in products))
-    grand_qty = float(totals.get("total_qty") or sum(float(p.get("total_qty") or 0) for p in products))
+    grand_sale = float(
+        totals.get("total_sales")
+        if totals.get("total_sales") is not None
+        else (totals.get("total_sale") or sum(float(p.get("total_sales") if p.get("total_sales") is not None else (p.get("total_amount") or p.get("total_sale") or 0)) for p in products))
+    )
+    grand_received = float(
+        totals.get("total_received")
+        if totals.get("total_received") is not None
+        else (totals.get("amount_paid") or sum(float(p.get("total_received") if p.get("total_received") is not None else (p.get("amount_paid") or 0)) for p in products))
+    )
+    grand_pending = float(
+        totals.get("total_pending")
+        if totals.get("total_pending") is not None
+        else (totals.get("balance_due") or sum(float(p.get("total_pending") if p.get("total_pending") is not None else (p.get("balance_due") or 0)) for p in products))
+    )
+    grand_qty = float(totals.get("total_qty") or sum(float(p.get("total_qty") or p.get("total_quantity") or 0) for p in products))
     collection_rate = (grand_received / grand_sale * 100) if grand_sale > 0 else 0.0
 
     # Banner
@@ -451,9 +475,9 @@ def build_daily_by_product(report_data: Union[Dict[str, Any], List[Dict]], repor
     current_row = 7
     for idx, p in enumerate(products, 1):
         fill = EVEN_FILL if current_row % 2 == 0 else ODD_FILL
-        sale = float(p.get("total_amount") or p.get("total_sale") or 0)
-        received = float(p.get("amount_paid") or 0)
-        pending = float(p.get("balance_due") or 0)
+        sale = float(p.get("total_sales") if p.get("total_sales") is not None else (p.get("total_amount") or p.get("total_sale") or 0))
+        received = float(p.get("total_received") if p.get("total_received") is not None else (p.get("amount_paid") or 0))
+        pending = float(p.get("total_pending") if p.get("total_pending") is not None else (p.get("balance_due") or 0))
         qty = float(p.get("total_quantity") or p.get("total_qty") or p.get("quantity") or 0)
         pp = p.get("purchase_price")
         avg_rate = float(p.get("avg_rate") or (sale / qty if qty > 0 else 0))
@@ -579,42 +603,114 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
     if not isinstance(rows, list):
         rows = []
 
-    # Sheet 1: Ledger Matrix
-    ws1 = wb.active
-    ws1.title = "Ledger Grid"
+    # Precompute row financials and overall page totals
+    enriched_rows = []
+    grand_sale = 0.0
+    grand_received = 0.0
+    grand_pending = 0.0
 
-    max_col_letter = get_column_letter(max(len(col_codes) + 3, 6))
-    ws1.merge_cells(f"A1:{max_col_letter}1")
-    t1 = ws1["A1"]
-    t1.value = f"DIGITIZED LEDGER GRID — {page_date or 'UNDATED'}"
-    t1.font = HEADER_FONT; t1.fill = HEADER_FILL; t1.alignment = Alignment(horizontal="center", vertical="center")
-    ws1.row_dimensions[1].height = 28
-
-    # ── Sheet 1 header: Customer | Col codes (qty display) | Total Amount | Notes
-    headers = ["#", "Customer Name"] + col_codes + ["Total Amount (₹)", "Notes / Tags"]
-    for ci, h in enumerate(headers, 1):
-        cell = ws1.cell(row=2, column=ci, value=h)
-        cell.font = SUBHDR_FONT; cell.fill = SUBHDR_FILL; cell.alignment = Alignment(horizontal="center"); cell.border = CELL_BORDER
-    ws1.row_dimensions[2].height = 22
-
-    needs_review_items = []
-    tot_amt_col = len(col_codes) + 3
-    notes_col = len(col_codes) + 4
-
-    for ri, row in enumerate(rows, start=3):
+    for row in rows:
         if not isinstance(row, dict):
             continue
-        fill = EVEN_FILL if ri % 2 == 0 else ODD_FILL
         c_name = row.get("customer_name_raw") or row.get("customer_name") or ""
-        ws1.cell(row=ri, column=1, value=ri-2).fill = fill
-        ws1.cell(row=ri, column=2, value=c_name).fill = fill
-
         cells_dict = row.get("cells", {})
         if not isinstance(cells_dict, dict):
             cells_dict = {}
 
-        row_total_amt = 0.0
+        # Calculate row sale from cells unless already set
+        calc_sale = 0.0
+        for code in col_codes:
+            c_val = cells_dict.get(code, {})
+            if isinstance(c_val, dict):
+                res_amt = c_val.get("resolved_amount")
+                qty = c_val.get("quantity")
+                rate = c_val.get("resolved_rate") if c_val.get("resolved_rate") is not None else c_val.get("rate")
+                if res_amt is not None:
+                    try:
+                        calc_sale += float(res_amt)
+                    except (ValueError, TypeError):
+                        pass
+                elif qty is not None and rate is not None:
+                    try:
+                        calc_sale += float(qty) * float(rate)
+                    except (ValueError, TypeError):
+                        pass
 
+        # Authoritative: row total_sale if set, else calc_sale
+        row_sale = float(
+            row.get("total_sale")
+            if row.get("total_sale") is not None
+            else (row.get("total_sales") if row.get("total_sales") is not None else (row.get("total_amount") or calc_sale))
+        )
+        row_paid = float(row.get("amount_paid") if row.get("amount_paid") is not None else (row.get("total_received") or 0.0))
+        row_due = float(row.get("balance_due") if row.get("balance_due") is not None else (row.get("total_pending") or (row_sale - row_paid)))
+        status_val = (row.get("payment_status") or ("paid" if row_sale > 0 and row_due <= 0.001 else "partial" if row_paid > 0 else "unpaid")).lower()
+
+        grand_sale += row_sale
+        grand_received += row_paid
+        grand_pending += row_due
+
+        enriched_rows.append({
+            "orig_row": row,
+            "c_name": c_name,
+            "cells_dict": cells_dict,
+            "row_sale": row_sale,
+            "row_paid": row_paid,
+            "row_due": row_due,
+            "status": status_val,
+            "notes": row.get("notes") or "",
+        })
+
+    collection_rate = (grand_received / grand_sale * 100) if grand_sale > 0 else 0.0
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # Sheet 1: Ledger Matrix
+    # ══════════════════════════════════════════════════════════════════════════
+    ws1 = wb.active
+    ws1.title = "Ledger Grid"
+
+    tot_sale_col = len(col_codes) + 3
+    recv_col = len(col_codes) + 4
+    pend_col = len(col_codes) + 5
+    status_col = len(col_codes) + 6
+    notes_col = len(col_codes) + 7
+    num_cols_total = notes_col
+
+    # Title Banner
+    max_col_letter = get_column_letter(max(num_cols_total, 8))
+    ws1.merge_cells(f"A1:{max_col_letter}1")
+    t1 = ws1["A1"]
+    t1.value = f"DIGITIZED LEDGER GRID — {page_date or 'UNDATED'}"
+    t1.font = HEADER_FONT; t1.fill = HEADER_FILL; t1.alignment = CENTER
+    ws1.row_dimensions[1].height = 32
+
+    # KPI Cards (Rows 3 & 4)
+    kpis = [
+        ("TOTAL SALES", f"₹{grand_sale:,.2f}", "16A34A"),
+        ("RECEIVED AMOUNT", f"₹{grand_received:,.2f}", "2563EB"),
+        ("PENDING BALANCE", f"₹{grand_pending:,.2f}", "DC2626"),
+        ("COLLECTION RATE", f"{collection_rate:.1f}%", "7C3AED"),
+    ]
+    _apply_kpi_cards(ws1, kpis, start_row=3, num_cols=num_cols_total)
+    ws1.row_dimensions[3].height = 18
+    ws1.row_dimensions[4].height = 24
+
+    # Table Headers (Row 6)
+    headers = ["#", "Customer Name"] + col_codes + ["Total Sale (₹)", "Received (₹)", "Pending (₹)", "Payment Status", "Notes / Tags"]
+    for ci, h in enumerate(headers, 1):
+        cell = ws1.cell(row=6, column=ci, value=h)
+        cell.font = SUBHDR_FONT; cell.fill = SUBHDR_FILL; cell.alignment = CENTER; cell.border = CELL_BORDER
+    ws1.row_dimensions[6].height = 22
+
+    needs_review_items = []
+    current_row = 7
+
+    for idx, er in enumerate(enriched_rows, 1):
+        fill = EVEN_FILL if current_row % 2 == 0 else ODD_FILL
+        ws1.cell(row=current_row, column=1, value=idx).alignment = CENTER
+        ws1.cell(row=current_row, column=2, value=er["c_name"]).alignment = LEFT
+
+        cells_dict = er["cells_dict"]
         for c_idx, code in enumerate(col_codes, start=3):
             cell_raw = cells_dict.get(code, {})
             if isinstance(cell_raw, (int, float, str)):
@@ -625,25 +721,12 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
                 cell_data = {}
 
             qty = cell_data.get("quantity")
-            # Use resolved_rate if available (DB-authoritative), else fall back to Gemini rate
             resolved_rate = cell_data.get("resolved_rate")
-            resolved_amount = cell_data.get("resolved_amount")
             gemini_rate = cell_data.get("rate")
             display_rate = resolved_rate if resolved_rate is not None else gemini_rate
             tag = cell_data.get("tag")
             conf = cell_data.get("confidence")
             circled = cell_data.get("circled_value")
-
-            if resolved_amount is not None:
-                try:
-                    row_total_amt += float(resolved_amount)
-                except (ValueError, TypeError):
-                    pass
-            elif qty is not None and display_rate is not None:
-                try:
-                    row_total_amt += float(qty) * float(display_rate)
-                except (ValueError, TypeError):
-                    pass
 
             txt = ""
             if qty is not None and display_rate is not None:
@@ -653,12 +736,10 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
             if tag:
                 txt += f" ({tag})"
 
-            c_elem = ws1.cell(row=ri, column=c_idx, value=txt or "-")
-            c_elem.fill = fill
-            c_elem.alignment = Alignment(horizontal="center")
-            c_elem.border = CELL_BORDER
+            c_elem = ws1.cell(row=current_row, column=c_idx, value=txt or "-")
+            c_elem.alignment = CENTER
 
-            # Confidence / circled / question-mark review flags
+            # Needs review check
             is_low_conf = False
             try:
                 if conf is not None and float(conf) < 0.8:
@@ -670,8 +751,8 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
 
             if is_low_conf or circled or (qty is not None and str(qty).strip() == "?"):
                 needs_review_items.append({
-                    "row": ri - 2,
-                    "customer": c_name,
+                    "row": idx,
+                    "customer": er["c_name"],
                     "column_code": code,
                     "product_code": cell_data.get("resolved_product_code") or "—",
                     "product_name": cell_data.get("resolved_product_name") or "—",
@@ -682,11 +763,10 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
                     "reason": "Low OCR confidence" if is_low_conf else "Circled / Flagged item"
                 })
 
-            # Also flag mapping / rate problems
             if mapping_issue and qty is not None and str(qty).strip() not in ("", "0"):
                 needs_review_items.append({
-                    "row": ri - 2,
-                    "customer": c_name,
+                    "row": idx,
+                    "customer": er["c_name"],
                     "column_code": code,
                     "product_code": cell_data.get("resolved_product_code") or "—",
                     "product_name": cell_data.get("resolved_product_name") or "—",
@@ -697,34 +777,80 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
                     "reason": mapping_issue
                 })
 
-        # Customer Total Amount cell in Sheet 1
-        tot_cell = ws1.cell(row=ri, column=tot_amt_col, value=round(row_total_amt, 2) if row_total_amt > 0 else "-")
-        tot_cell.fill = fill
-        tot_cell.font = TOTAL_FONT
-        tot_cell.border = CELL_BORDER
-        if row_total_amt > 0:
-            tot_cell.number_format = NUM_FMT
-            tot_cell.alignment = RIGHT
+        # Total Sale
+        sc = ws1.cell(row=current_row, column=tot_sale_col, value=er["row_sale"])
+        sc.number_format = NUM_FMT; sc.alignment = RIGHT
+        sc.font = Font(name="Segoe UI", size=9, bold=True, color="166534")
+
+        # Received
+        pc = ws1.cell(row=current_row, column=recv_col, value=er["row_paid"])
+        pc.number_format = NUM_FMT; pc.alignment = RIGHT
+        pc.font = Font(name="Segoe UI", size=9, bold=True, color="1E40AF")
+
+        # Pending
+        dc = ws1.cell(row=current_row, column=pend_col, value=er["row_due"])
+        dc.number_format = NUM_FMT; dc.alignment = RIGHT
+        dc.font = Font(name="Segoe UI", size=9, bold=True, color="991B1B")
+
+        # Payment Status
+        st_cell = ws1.cell(row=current_row, column=status_col, value=er["status"].upper())
+        st_cell.alignment = CENTER
+        if er["status"] == "paid":
+            st_cell.fill = PAID_FILL; st_cell.font = PAID_FONT
+        elif er["status"] == "partial":
+            st_cell.fill = PARTIAL_FILL; st_cell.font = PARTIAL_FONT
         else:
-            tot_cell.alignment = CENTER
+            st_cell.fill = UNPAID_FILL; st_cell.font = UNPAID_FONT
 
-        ws1.cell(row=ri, column=notes_col, value=row.get("notes") or "").fill = fill
+        # Notes / Tags
+        nc = ws1.cell(row=current_row, column=notes_col, value=er["notes"])
+        nc.alignment = LEFT; nc.font = BODY_FONT
 
-    # Sheet 1 Bottom Total Row
-    if rows:
-        tot_ri = len(rows) + 3
+        # Apply borders and fills
+        for ci in range(1, notes_col + 1):
+            c = ws1.cell(row=current_row, column=ci)
+            c.border = CELL_BORDER
+            if ci != status_col:
+                c.fill = fill
+                if ci not in [tot_sale_col, recv_col, pend_col]:
+                    c.font = BODY_FONT
+
+        ws1.row_dimensions[current_row].height = 20
+        current_row += 1
+
+    # Grand Total Row for Sheet 1
+    if enriched_rows:
+        tot_ri = current_row
         ws1.row_dimensions[tot_ri].height = 24
         for ci in range(1, notes_col + 1):
             c = ws1.cell(row=tot_ri, column=ci)
-            c.fill = TOTAL_FILL
-            c.font = TOTAL_FONT
-            c.border = CELL_BORDER
+            c.fill = TOTAL_FILL; c.font = TOTAL_FONT; c.border = CELL_BORDER
 
-        ws1.cell(row=tot_ri, column=2, value="GRAND TOTAL").alignment = Alignment(horizontal="right", vertical="center")
-        tot_amt_cell = ws1.cell(row=tot_ri, column=tot_amt_col, value=f"=SUM({get_column_letter(tot_amt_col)}3:{get_column_letter(tot_amt_col)}{tot_ri-1})")
-        tot_amt_cell.number_format = NUM_FMT
-        tot_amt_cell.alignment = RIGHT
-        tot_amt_cell.font = TOTAL_FONT
+        ws1.merge_cells(f"A{tot_ri}:{get_column_letter(len(col_codes) + 2)}{tot_ri}")
+        lbl = ws1.cell(row=tot_ri, column=1, value="GRAND TOTAL")
+        lbl.alignment = RIGHT; lbl.font = TOTAL_FONT; lbl.fill = TOTAL_FILL; lbl.border = CELL_BORDER
+
+        # Total Sale formula
+        tot_col_let = get_column_letter(tot_sale_col)
+        tot_sale_cell = ws1.cell(row=tot_ri, column=tot_sale_col, value=f"=SUM({tot_col_let}7:{tot_col_let}{tot_ri-1})")
+        tot_sale_cell.number_format = NUM_FMT; tot_sale_cell.alignment = RIGHT; tot_sale_cell.font = TOTAL_FONT
+
+        # Total Received formula
+        recv_col_let = get_column_letter(recv_col)
+        recv_cell = ws1.cell(row=tot_ri, column=recv_col, value=f"=SUM({recv_col_let}7:{recv_col_let}{tot_ri-1})")
+        recv_cell.number_format = NUM_FMT; recv_cell.alignment = RIGHT; recv_cell.font = TOTAL_FONT
+
+        # Total Pending formula
+        pend_col_let = get_column_letter(pend_col)
+        pend_cell = ws1.cell(row=tot_ri, column=pend_col, value=f"=SUM({pend_col_let}7:{pend_col_let}{tot_ri-1})")
+        pend_cell.number_format = NUM_FMT; pend_cell.alignment = RIGHT; pend_cell.font = TOTAL_FONT
+
+        # Status / collection badge
+        st_tot = ws1.cell(row=tot_ri, column=status_col, value=f"{collection_rate:.1f}% Recv")
+        st_tot.alignment = CENTER; st_tot.font = TOTAL_FONT
+
+        # Notes col empty
+        ws1.cell(row=tot_ri, column=notes_col, value="")
 
     # ── Sheet 2: Flat Entries List ─────────────────────────────────────────
     ws2 = wb.create_sheet(title="Entries Flat List")
@@ -821,9 +947,10 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
             c.font = TOTAL_FONT
             c.border = CELL_BORDER
 
-        tot_label = ws2.cell(row=e_row, column=5, value="TOTAL")
+        ws2.merge_cells(f"A{e_row}:F{e_row}")
+        tot_label = ws2.cell(row=e_row, column=1, value="TOTAL")
         tot_label.font = TOTAL_FONT
-        tot_label.alignment = Alignment(horizontal="right", vertical="center")
+        tot_label.alignment = RIGHT
 
         # Total Quantity (Column G / 7)
         qty_cell = ws2.cell(row=e_row, column=7, value=f"=SUM(G2:G{e_row-1})")
@@ -836,7 +963,35 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
         amt_cell.font = TOTAL_FONT
         amt_cell.number_format = NUM_FMT
         amt_cell.alignment = RIGHT
-        e_row += 1
+
+        # Page Financial Summary on Sheet 2
+        sum_start_row = e_row + 2
+        ws2.merge_cells(f"B{sum_start_row}:D{sum_start_row}")
+        hdr = ws2.cell(row=sum_start_row, column=2, value="PAGE FINANCIAL SUMMARY")
+        hdr.font = SUBHDR_FONT; hdr.fill = SUBHDR_FILL; hdr.alignment = CENTER; hdr.border = CELL_BORDER
+        for c_i in [3, 4]:
+            ws2.cell(row=sum_start_row, column=c_i).border = CELL_BORDER
+
+        fin_items = [
+            ("Total Sales", grand_sale, "166534"),
+            ("Total Received", grand_received, "1E40AF"),
+            ("Total Pending", grand_pending, "991B1B"),
+            ("Collection Rate", f"{collection_rate:.1f}%", "7C3AED"),
+        ]
+        for fi, (lbl, val, col_hex) in enumerate(fin_items, start=sum_start_row + 1):
+            ws2.merge_cells(f"B{fi}:C{fi}")
+            l_cell = ws2.cell(row=fi, column=2, value=lbl)
+            l_cell.font = TOTAL_FONT; l_cell.fill = EVEN_FILL; l_cell.alignment = LEFT; l_cell.border = CELL_BORDER
+            ws2.cell(row=fi, column=3).border = CELL_BORDER
+
+            v_cell = ws2.cell(row=fi, column=4, value=val)
+            v_cell.font = Font(name="Segoe UI", size=9, bold=True, color=col_hex)
+            v_cell.fill = EVEN_FILL; v_cell.border = CELL_BORDER
+            if isinstance(val, (int, float)):
+                v_cell.number_format = NUM_FMT
+                v_cell.alignment = RIGHT
+            else:
+                v_cell.alignment = CENTER
     ws3 = wb.create_sheet(title="Needs Review")
     headers3 = [
         "Row #", "Customer", "Column Code", "Product Code", "Product Name",
@@ -868,11 +1023,17 @@ def build_ledger_page_excel(draft_data: Dict[str, Any], page_date: str) -> io.By
     else:
         ws3.cell(row=2, column=1, value="No items requiring manual review. All entries parsed cleanly.").font = BODY_FONT
 
-    # Adjust column widths across sheets
-    for ws in [ws1, ws2, ws3]:
+    # Set explicit balanced widths for Sheet 1
+    w1_cols = [6, 26] + [12] * len(col_codes) + [16, 16, 16, 14, 22]
+    for ci, w in enumerate(w1_cols, 1):
+        ws1.column_dimensions[get_column_letter(ci)].width = w
+
+    # Dynamic balanced widths for Sheet 2 and Sheet 3 (ignoring top title if merged)
+    for ws in [ws2, ws3]:
         for col in ws.columns:
             col_letter = get_column_letter(col[0].column)
-            max_len = max(len(str(cell.value or "")) for cell in col)
+            col_cells = [cell for cell in col if cell.row > 1]
+            max_len = max((len(str(cell.value or "")) for cell in col_cells), default=10)
             ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
     buf = io.BytesIO()

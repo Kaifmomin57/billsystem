@@ -595,6 +595,37 @@ def download_upload_excel(
     # the current authoritative product/rate data (handles stale drafts).
     draft = resolve_ledger_rates(draft, db)
 
+    # Attach bill financials if bills have been created for this upload
+    bills = db.query(Bill).filter(Bill.upload_id == upload_id).all()
+    if bills:
+        bill_by_cust_id = {b.customer_id: b for b in bills if b.customer_id}
+        cust_ids = [b.customer_id for b in bills if b.customer_id]
+        custs = db.query(Customer).filter(Customer.id.in_(cust_ids)).all() if cust_ids else []
+        cust_name_to_bill = {c.name.strip().lower(): bill_by_cust_id[c.id] for c in custs if c.id in bill_by_cust_id}
+
+        # Also load aliases for matching
+        aliases = db.query(CustomerAlias).filter(CustomerAlias.customer_id.in_(cust_ids)).all() if cust_ids else []
+        for al in aliases:
+            if al.alias and al.customer_id in bill_by_cust_id:
+                cust_name_to_bill[al.alias.strip().lower()] = bill_by_cust_id[al.customer_id]
+
+        rows = draft.get("rows", [])
+        for row in rows:
+            matched_bill = None
+            if row.get("customer_id") and row["customer_id"] in bill_by_cust_id:
+                matched_bill = bill_by_cust_id[row["customer_id"]]
+            else:
+                c_name = (row.get("customer_name") or "").strip().lower()
+                c_raw = (row.get("customer_name_raw") or "").strip().lower()
+                matched_bill = cust_name_to_bill.get(c_name) or cust_name_to_bill.get(c_raw)
+
+            if matched_bill:
+                row["total_sale"] = float(matched_bill.total_amount or 0)
+                row["amount_paid"] = float(matched_bill.amount_paid or 0)
+                row["balance_due"] = float(matched_bill.balance_due or 0)
+                row["payment_status"] = matched_bill.payment_status or "unpaid"
+                row["bill_no"] = matched_bill.bill_no
+
     stream = build_ledger_page_excel(draft, upload.page_date or "unknown")
     filename = f"digitized_ledger_{upload.page_date or 'page'}_{upload_id}.xlsx"
     
