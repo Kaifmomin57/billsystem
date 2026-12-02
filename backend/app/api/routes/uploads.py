@@ -143,36 +143,39 @@ async def upload_and_process_bill(
     stored_image_path = filename
     image_url = f"/media/{filename}"
 
-    # Create Upload DB record immediately
-    upload = Upload(
-        upload_type=upload_type,
-        image_path=stored_image_path,
-        image_hash=img_hash,
-        status="processing"
-    )
-    db.add(upload)
-    db.commit()
-    db.refresh(upload)
-
     try:
-        parsed_json, meta = analyze_image(
-            proc_bytes,
-            file.content_type or "image/jpeg",
-            upload_type
-        )
+        # Run Gemini AI in worker thread while warming/keeping DB ready, single commit at end (saves NeonDB roundtrips)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future_gemini = executor.submit(
+                analyze_image,
+                proc_bytes,
+                file.content_type or "image/jpeg",
+                upload_type
+            )
+            # Pre-warm DB connection / cache while Gemini is running
+            if upload_type == "ledger":
+                _ = db.query(Product.id).limit(1).first()
+            parsed_json, meta = future_gemini.result()
 
         # Format draft data
         if upload_type == "ledger":
             enriched = _enrich_draft(parsed_json, db)
-            upload.page_date = enriched.get("page_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            upload.draft_data = json.dumps(enriched)
+            page_date = enriched.get("page_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            draft_json = json.dumps(enriched)
         else:
-            # Single bill format to standard draft
-            upload.page_date = parsed_json.get("invoice", {}).get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            upload.draft_data = json.dumps(parsed_json)
+            page_date = parsed_json.get("invoice", {}).get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            draft_json = json.dumps(parsed_json)
 
-        upload.gemini_raw_response = json.dumps({"parsed": parsed_json, "meta": meta})
-        upload.status = "needs_review"
+        upload = Upload(
+            upload_type=upload_type,
+            image_path=stored_image_path,
+            image_hash=img_hash,
+            page_date=page_date,
+            draft_data=draft_json,
+            gemini_raw_response=json.dumps({"parsed": parsed_json, "meta": meta}),
+            status="needs_review"
+        )
+        db.add(upload)
         db.commit()
         db.refresh(upload)
 
@@ -189,8 +192,14 @@ async def upload_and_process_bill(
         }
 
     except Exception as e:
-        upload.status = "failed"
-        upload.error_message = str(e)
+        upload = Upload(
+            upload_type=upload_type,
+            image_path=stored_image_path,
+            image_hash=img_hash,
+            status="failed",
+            error_message=str(e)
+        )
+        db.add(upload)
         db.commit()
         raise HTTPException(status_code=500, detail=f"Gemini AI processing error: {str(e)}")
 
@@ -615,26 +624,20 @@ async def quick_bill_upload_and_extract(
     else:
         proc_bytes = contents
 
-    upload = Upload(
-        upload_type="bill",
-        image_path=safe_name,
-        image_hash=img_hash,
-        status="processing"
-    )
-    db.add(upload)
-    db.commit()
-    db.refresh(upload)
-
     try:
-        parsed_json, meta = analyze_image(
-            proc_bytes,
-            file.content_type or "image/jpeg",
-            upload_type="quick_bill"
-        )
+        # Run Gemini AI in parallel while preloading active products & column mappings from NeonDB
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future_gemini = executor.submit(
+                analyze_image,
+                proc_bytes,
+                file.content_type or "image/jpeg",
+                "quick_bill"
+            )
+            active_prods = db.query(Product).filter(Product.is_active == True).all()
+            col_prod_map = _load_column_mappings(db)
+            parsed_json, meta = future_gemini.result()
 
         # In-memory product matching (by product_code, column_code, or name)
-        active_prods = db.query(Product).filter(Product.is_active == True).all()
-        col_prod_map = _load_column_mappings(db)
         prod_by_code = {p.product_code.strip().lower(): p for p in active_prods if p.product_code}
         for c_code, c_prod in col_prod_map.items():
             prod_by_code.setdefault(c_code.strip().lower(), c_prod)
@@ -694,10 +697,16 @@ async def quick_bill_upload_and_extract(
             "subtotal": round(subtotal, 2),
         }
 
-        upload.page_date = page_date
-        upload.draft_data = json.dumps(draft_payload)
-        upload.gemini_raw_response = json.dumps({"parsed": parsed_json, "meta": meta})
-        upload.status = "needs_review"
+        upload = Upload(
+            upload_type="bill",
+            image_path=safe_name,
+            image_hash=img_hash,
+            page_date=page_date,
+            draft_data=json.dumps(draft_payload),
+            gemini_raw_response=json.dumps({"parsed": parsed_json, "meta": meta}),
+            status="needs_review"
+        )
+        db.add(upload)
         db.commit()
         db.refresh(upload)
 
@@ -714,8 +723,14 @@ async def quick_bill_upload_and_extract(
         }
 
     except Exception as e:
-        upload.status = "failed"
-        upload.error_message = str(e)
+        upload = Upload(
+            upload_type="bill",
+            image_path=safe_name,
+            image_hash=img_hash,
+            status="failed",
+            error_message=str(e)
+        )
+        db.add(upload)
         db.commit()
         raise HTTPException(status_code=500, detail=f"Quick bill AI extraction error: {str(e)}")
 

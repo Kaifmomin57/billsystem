@@ -830,8 +830,8 @@ export default function UploadPage() {
   const handleFileSelect = async (selectedFile) => {
     if (!selectedFile) return;
     const isSingleBill = uploadType === "bill";
-    const maxDim = isSingleBill ? 1200 : 1600;
-    const quality = isSingleBill ? 0.78 : 0.80;
+    const maxDim = isSingleBill ? 1024 : 1280;
+    const quality = isSingleBill ? 0.72 : 0.75;
     try {
       const res = await processImageFile(selectedFile, 0, maxDim, quality);
       setFile(res.file);

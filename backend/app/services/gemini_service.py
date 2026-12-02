@@ -39,10 +39,10 @@ MODELS = [
 ]
 
 LEDGER_PROMPT = """You are an expert document AI parsing Indian business ledgers and handwritten sales slips (e.g. fish, poultry, mandi trade).
-Analyze the image with extreme precision and return ONLY valid JSON matching this schema:
+Analyze the image with extreme precision and return ONLY valid compact JSON matching this schema:
 
 {
-  "page_date": "YYYY-MM-DD or raw date string from page or null",
+  "page_date": "YYYY-MM-DD or raw date string or null",
   "column_codes": ["..."],
   "rows": [
     {
@@ -50,12 +50,6 @@ Analyze the image with extreme precision and return ONLY valid JSON matching thi
       "cells": {
         "COLUMN_CODE": {
           "quantity": 5.5,
-          "rate": null,
-          "tag": null,
-          "circled_value": null,
-          "is_live": false,
-          "struck_out": false,
-          "raw_text": "5.5 T",
           "confidence": 0.95
         }
       }
@@ -63,7 +57,11 @@ Analyze the image with extreme precision and return ONLY valid JSON matching thi
   ]
 }
 
-CRITICAL RULES:
+COMPACTNESS RULES (CRITICAL FOR SPEED):
+- OMIT empty/blank cells completely from `cells`! Only include cells that have a quantity or circled value.
+- OMIT optional keys (`rate`, `tag`, `circled_value`, `is_live`, `struck_out`, `raw_text`) unless they are non-null / true! Include `rate` ONLY when explicitly written (e.g. fraction 39/50), `tag` ONLY when a letter suffix exists, `is_live: true` + `circled_value` ONLY when circled, `struck_out: true` ONLY when crossed out.
+
+CRITICAL EXTRACTION RULES:
 0. ORIENTATION & ROTATION (CRITICAL):
    The photo might be taken sideways (rotated 90° or 270°) or in landscape/skewed orientation. First detect the primary text reading direction from customer names and numbers, and extract all rows and columns along the true text lines regardless of image rotation.
 
