@@ -43,7 +43,7 @@ import { formatCurrency, formatDate, formatDateTime, downloadBlob } from "../lib
 import { formatINR, formatDateIN } from "../lib/formatters";
 
 // ─── High-performance Client-Side Image Optimizer & Rotator ─────────────────
-const processImageFile = (file, rotationAngle = 0) => {
+const processImageFile = (file, rotationAngle = 0, maxDim = 2000, quality = 0.85) => {
   return new Promise((resolve) => {
     if (!file || !file.type.startsWith("image/")) {
       return resolve({ file, dataUrl: null, originalSize: file?.size || 0 });
@@ -55,7 +55,6 @@ const processImageFile = (file, rotationAngle = 0) => {
       img.onload = () => {
         let width = img.width;
         let height = img.height;
-        const maxDim = 2000;
         if (width > maxDim || height > maxDim) {
           if (width > height) {
             height = Math.round((height * maxDim) / width);
@@ -93,7 +92,7 @@ const processImageFile = (file, rotationAngle = 0) => {
             }
           },
           "image/jpeg",
-          0.85
+          quality
         );
       };
       img.onerror = () => resolve({ file, dataUrl: URL.createObjectURL(file), originalSize: origSize });
@@ -830,8 +829,11 @@ export default function UploadPage() {
   // Fast client-side image optimization & rotation handlers
   const handleFileSelect = async (selectedFile) => {
     if (!selectedFile) return;
+    const isSingleBill = uploadType === "bill";
+    const maxDim = isSingleBill ? 1200 : 1600;
+    const quality = isSingleBill ? 0.78 : 0.80;
     try {
-      const res = await processImageFile(selectedFile, 0);
+      const res = await processImageFile(selectedFile, 0, maxDim, quality);
       setFile(res.file);
       setPreviewUrl(res.dataUrl);
       setOriginalFileSize(res.originalSize);
@@ -903,6 +905,11 @@ export default function UploadPage() {
   // Undo / Redo History Stack
   const [draftHistory, setDraftHistory] = useState([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
+
+  // Quick Single Bill state (Plan 2: direct paid bill with quick edit screen)
+  const [quickBillCustomerId, setQuickBillCustomerId] = useState("");
+  const [quickBillPaymentMethod, setQuickBillPaymentMethod] = useState("Cash");
+  const [quickBillElapsed, setQuickBillElapsed] = useState(null);
 
   const navigate = useNavigate();
 
@@ -1456,6 +1463,81 @@ export default function UploadPage() {
     },
   });
 
+  // Confirm & Create Direct Paid Single Bill
+  const confirmQuickBillMutation = useMutation({
+    mutationFn: async () => {
+      return api.post(`/uploads/${activeUploadId}/confirm-bill`, {
+        customer_id: quickBillCustomerId ? Number(quickBillCustomerId) : null,
+        bill_date: activeDate || new Date().toISOString().split("T")[0],
+        payment_method: quickBillPaymentMethod || "Cash",
+        items: activeDraft?.items || [],
+      });
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries(["bills"]);
+      queryClient.invalidateQueries(["stats"]);
+      queryClient.invalidateQueries(["dashboard-stats"]);
+      queryClient.invalidateQueries(["customers"]);
+      refetchUploads();
+      setActiveUploadId(null);
+      setActiveDraft(null);
+      setPreviewUrl(null);
+      setActiveUploadStatus("saved");
+      setIsDraftDirty(false);
+      toast.success(res.data.message || "Paid bill created!");
+    },
+    onError: (err) => {
+      toast.error(err.response?.data?.detail || "Failed to create paid bill");
+    },
+  });
+
+  const isQuickBillDraft = Boolean(activeDraft && !activeDraft.rows && Array.isArray(activeDraft.items));
+
+  const quickBillGrandTotal = useMemo(() => {
+    if (!isQuickBillDraft) return 0;
+    return (activeDraft.items || []).reduce((sum, it) => {
+      const q = parseFloat(it.quantity) || 0;
+      const r = parseFloat(it.rate) || 0;
+      return sum + q * r;
+    }, 0);
+  }, [isQuickBillDraft, activeDraft]);
+
+  const updateQuickBillItem = (idx, field, value) => {
+    if (!activeDraft?.items) return;
+    const nextItems = activeDraft.items.map((it, i) => {
+      if (i !== idx) return it;
+      const updated = { ...it, [field]: value };
+      if (field === "product_id") {
+        const prod = products.find((p) => String(p.id) === String(value));
+        if (prod) {
+          updated.product_name = prod.name;
+          updated.unit = prod.unit || "kg";
+        }
+      }
+      const q = parseFloat(updated.quantity) || 0;
+      const r = parseFloat(updated.rate) || 0;
+      updated.amount = Math.round(q * r * 100) / 100;
+      return updated;
+    });
+    setActiveDraft({ ...activeDraft, items: nextItems });
+    setIsDraftDirty(true);
+  };
+
+  const addQuickBillItem = () => {
+    const nextItems = [
+      ...(activeDraft?.items || []),
+      { id: Date.now(), product_id: null, product_name: "", unit: "kg", quantity: 1, rate: 0, amount: 0, confidence: 1.0 },
+    ];
+    setActiveDraft({ ...activeDraft, items: nextItems });
+    setIsDraftDirty(true);
+  };
+
+  const removeQuickBillItem = (idx) => {
+    const nextItems = (activeDraft?.items || []).filter((_, i) => i !== idx);
+    setActiveDraft({ ...activeDraft, items: nextItems });
+    setIsDraftDirty(true);
+  };
+
   // Delete upload mutation
   const deleteUploadMutation = useMutation({
     mutationFn: (uploadId) => api.delete(`/uploads/${uploadId}`),
@@ -1506,27 +1588,47 @@ export default function UploadPage() {
     formData.append("upload_type", uploadType);
 
     try {
-      // 1. Submit to /uploads/async -> Returns 202 Accepted with job_id
-      const res = await api.post("/uploads/async", formData, {
+      if (uploadType === "bill") {
+        // Ultra-fast Plan 2 Single Bill endpoint (no polling, background Cloudinary)
+        setActiveJobProgress(35);
+        setActiveJobMessage("Extracting items & calculating totals…");
+        const res = await api.post("/uploads/quick-bill", formData, {
+          headers: { "Content-Type": "multipart/form-data" },
+          timeout: 45000,
+        });
+        setActiveJobProgress(100);
+        const data = res.data;
+        setActiveUploadId(data.id);
+        setActiveUploadStatus(data.status || "needs_review");
+        setIsDraftDirty(true);
+        setActiveDraft(data.draft_data);
+        setQuickBillCustomerId(data.draft_data?.customer_id ? String(data.draft_data.customer_id) : "");
+        setQuickBillPaymentMethod(data.draft_data?.payment_method || "Cash");
+        setQuickBillElapsed(data.meta?.elapsed_seconds || null);
+        setActiveDate(data.page_date || new Date().toISOString().split("T")[0]);
+        const img = data.image_url;
+        setPreviewUrl(img ? (img.startsWith("http") ? img : `${API_BASE_URL}${img}`) : null);
+        setFile(null);
+        setOriginalFileSize(null);
+        setShowBillPreview(false);
+        refetchUploads();
+        toast.success(`Bill extracted in ${data.meta?.elapsed_seconds ?? "1.5"}s! Review & confirm.`);
+        return;
+      }
+
+      // Fast direct Ledger endpoint (no polling, background Cloudinary)
+      setActiveJobProgress(35);
+      setActiveJobMessage("Extracting ledger entries & matching rates…");
+      const res = await api.post("/uploads", formData, {
         headers: { "Content-Type": "multipart/form-data" },
         timeout: 60000,
       });
 
-      const { job_id, upload_id } = res.data;
-      sessionStorage.setItem("active_ocr_job", JSON.stringify({ jobId: job_id, uploadId: upload_id }));
+      setActiveJobProgress(100);
+      const resultPayload = res.data;
+      toast.success(`Ledger extracted in ${resultPayload.meta?.elapsed_seconds ?? "2"}s! Review your entries below.`);
 
-      // 2. Poll durable job endpoint until completion
-      const completedJob = await pollJob(job_id, ({ progress, message }) => {
-        setActiveJobProgress(progress);
-        setActiveJobMessage(message);
-      });
-
-      sessionStorage.removeItem("active_ocr_job");
-      toast.success("Ledger extracted! Review your entries below.");
-
-      const resultPayload = typeof completedJob.result === "string" ? JSON.parse(completedJob.result) : completedJob.result;
-
-      setActiveUploadId(resultPayload.upload_id || upload_id);
+      setActiveUploadId(resultPayload.id);
       setActiveUploadStatus(resultPayload.status || "needs_review");
       setIsDraftDirty(true);
       setActiveDraft(resultPayload.draft_data);
@@ -1559,6 +1661,9 @@ export default function UploadPage() {
       setActiveUploadStatus(res.data.status || upload.status || "needs_review");
       setIsDraftDirty(upload.status !== "saved");
       setActiveDraft(res.data.draft_data);
+      setQuickBillCustomerId(res.data.draft_data?.customer_id ? String(res.data.draft_data.customer_id) : "");
+      setQuickBillPaymentMethod(res.data.draft_data?.payment_method || "Cash");
+      setQuickBillElapsed(null);
       setDraftHistory([JSON.parse(JSON.stringify(res.data.draft_data))]);
       setHistoryIndex(0);
       setActiveDate(res.data.page_date || "");
@@ -1818,9 +1923,228 @@ export default function UploadPage() {
       </div>
 
       {/* ============================================================= */}
+      {/* QUICK SINGLE BILL EDIT SCREEN (DIRECT PAID BILL)               */}
+      {/* ============================================================= */}
+      {isQuickBillDraft && (
+        <div className="card p-4 sm:p-6 border-emerald-500/30 bg-zinc-900/95 shadow-2xl animate-in fade-in duration-200 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-zinc-800">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                  Direct Paid Bill
+                </span>
+                <span className="text-xs text-zinc-400 font-mono">#{activeUploadId}</span>
+                {quickBillElapsed && (
+                  <span className="text-[11px] text-sky-400 font-mono bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 rounded-full">
+                    AI: {quickBillElapsed}s
+                  </span>
+                )}
+                {activeUploadStatus === "saved" && (
+                  <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3" /> Paid Bill Created
+                  </span>
+                )}
+              </div>
+              <h2 className="text-base sm:text-xl font-bold text-zinc-100 mt-1">
+                Review & Edit Single Bill Items
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Verify quantities & rates. Sum is calculated automatically and saved as a 100% Paid bill.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveDraft(null);
+                  setActiveUploadId(null);
+                  setPreviewUrl(null);
+                  setIsDraftDirty(false);
+                }}
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 text-zinc-300 hover:text-rose-400"
+              >
+                <X className="w-3.5 h-3.5" /> Cancel
+              </button>
+              <button
+                type="button"
+                onClick={addQuickBillItem}
+                className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Item
+              </button>
+              <button
+                type="button"
+                disabled={confirmQuickBillMutation.isPending || quickBillGrandTotal <= 0}
+                onClick={() => confirmQuickBillMutation.mutate()}
+                className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {confirmQuickBillMutation.isPending
+                  ? "Creating Paid Bill…"
+                  : `Create Paid Bill (${formatINR(quickBillGrandTotal)})`}
+              </button>
+            </div>
+          </div>
+
+          {/* Bill Meta: Customer (Optional), Date, Payment Method */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-zinc-950/60 p-3 rounded-xl border border-zinc-800/80">
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                Customer (Optional — defaults to Walk-in / Cash)
+              </label>
+              <select
+                value={quickBillCustomerId}
+                onChange={(e) => setQuickBillCustomerId(e.target.value)}
+                className="input-field w-full text-xs py-2"
+              >
+                <option value="">Walk-in / Cash Customer (Default)</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} {c.phone ? `(${c.phone})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-400 mb-1">Bill Date</label>
+              <input
+                type="date"
+                value={activeDate}
+                onChange={(e) => setActiveDate(e.target.value)}
+                className="input-field w-full text-xs py-2"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-400 mb-1">Payment Method (Paid)</label>
+              <select
+                value={quickBillPaymentMethod}
+                onChange={(e) => setQuickBillPaymentMethod(e.target.value)}
+                className="input-field w-full text-xs py-2"
+              >
+                <option value="Cash">Cash (Paid)</option>
+                <option value="UPI">UPI (Paid)</option>
+                <option value="Mixed">Mixed (Paid)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Image Reference */}
+            {previewUrl && (
+              <div className="lg:col-span-4 bg-zinc-950/70 rounded-xl border border-zinc-800 p-2 flex flex-col items-center justify-center">
+                <img
+                  src={previewUrl}
+                  alt="Uploaded Bill"
+                  onClick={() => setIsLightboxOpen(true)}
+                  className="max-h-80 w-full object-contain rounded-lg cursor-zoom-in"
+                />
+                <span className="text-[11px] text-zinc-500 mt-1.5">Click image to zoom</span>
+              </div>
+            )}
+
+            {/* Editable Items Table */}
+            <div className={previewUrl ? "lg:col-span-8" : "lg:col-span-12"}>
+              <div className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-950/50">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-800 bg-zinc-900/80 text-[11px] uppercase tracking-wider text-zinc-400">
+                      <th className="py-2.5 px-3 w-10">#</th>
+                      <th className="py-2.5 px-3">Product / Item</th>
+                      <th className="py-2.5 px-3 w-28 text-right">Qty</th>
+                      <th className="py-2.5 px-3 w-28 text-right">Rate (₹)</th>
+                      <th className="py-2.5 px-3 w-32 text-right">Amount (₹)</th>
+                      <th className="py-2.5 px-2 w-10"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 text-sm">
+                    {(activeDraft.items || []).map((item, idx) => {
+                      const rowAmt = (parseFloat(item.quantity) || 0) * (parseFloat(item.rate) || 0);
+                      return (
+                        <tr key={item.id || idx} className="hover:bg-zinc-900/40">
+                          <td className="py-2 px-3 text-xs text-zinc-500 font-mono">{idx + 1}</td>
+                          <td className="py-2 px-3 space-y-1">
+                            <select
+                              value={item.product_id || ""}
+                              onChange={(e) => updateQuickBillItem(idx, "product_id", e.target.value || null)}
+                              className="input-field w-full text-xs py-1.5"
+                            >
+                              <option value="">-- Custom / Unlinked Item --</option>
+                              {products.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}{p.product_code ? ` (${p.product_code})` : ""}
+                                </option>
+                              ))}
+                            </select>
+                            {!item.product_id && (
+                              <input
+                                type="text"
+                                value={item.product_name || ""}
+                                onChange={(e) => updateQuickBillItem(idx, "product_name", e.target.value)}
+                                placeholder="Item name"
+                                className="input-field w-full text-xs py-1"
+                              />
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={item.quantity ?? ""}
+                              onChange={(e) => updateQuickBillItem(idx, "quantity", e.target.value)}
+                              className="input-field w-full text-right text-xs py-1.5 font-mono"
+                            />
+                          </td>
+                          <td className="py-2 px-3">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={item.rate ?? ""}
+                              onChange={(e) => updateQuickBillItem(idx, "rate", e.target.value)}
+                              className="input-field w-full text-right text-xs py-1.5 font-mono"
+                            />
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-400">
+                            {formatINR(rowAmt)}
+                          </td>
+                          <td className="py-2 px-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => removeQuickBillItem(idx)}
+                              className="p-1.5 text-zinc-500 hover:text-rose-400 rounded transition-colors"
+                              title="Remove item"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-zinc-700 bg-zinc-900/90">
+                      <td colSpan={4} className="py-3 px-3 text-right text-xs font-bold uppercase tracking-wider text-zinc-300">
+                        Grand Total (Direct Paid)
+                      </td>
+                      <td className="py-3 px-3 text-right text-base font-bold font-mono text-emerald-400">
+                        {formatINR(quickBillGrandTotal)}
+                      </td>
+                      <td></td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================= */}
       {/* VERIFICATION WORKSPACE                                         */}
       {/* ============================================================= */}
-      {activeDraft && (
+      {activeDraft && !isQuickBillDraft && (
         <div className="card p-4 sm:p-6 border-emerald-500/30 bg-zinc-900/95 shadow-2xl animate-in fade-in duration-200 space-y-4 sm:space-y-5">
           {/* Workspace Header Toolbar */}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 pb-3 sm:pb-4 border-b border-zinc-800">

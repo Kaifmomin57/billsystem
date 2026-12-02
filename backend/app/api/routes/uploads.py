@@ -6,7 +6,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 import concurrent.futures
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks, Body, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
 
@@ -112,28 +112,32 @@ def _enrich_draft(draft: Dict[str, Any], db: Session) -> Dict[str, Any]:
 
 @router.post("", response_model=Dict[str, Any])
 async def upload_and_process_bill(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     upload_type: str = Form("ledger"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     contents = await file.read()
-    if len(contents) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 10MB)")
-        
+    if len(contents) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 15MB)")
+
     img_hash = hashlib.sha256(contents).hexdigest()
-    
+
     # Save original image
     filename = f"{uuid.uuid4()}_{file.filename}"
     save_path = os.path.join(settings.UPLOAD_DIR, filename)
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     with open(save_path, "wb") as f:
         f.write(contents)
-        
-    # Preprocess image
-    proc_path = preprocess_image(save_path)
-    with open(proc_path, "rb") as f:
-        proc_bytes = f.read()
+
+    # Skip heavy PIL preprocessing if client already compressed the image
+    if len(contents) > 450_000:
+        proc_path = preprocess_image(save_path)
+        with open(proc_path, "rb") as f:
+            proc_bytes = f.read()
+    else:
+        proc_bytes = contents
 
     # Initial file paths (local fallback immediately available)
     stored_image_path = filename
@@ -150,30 +154,13 @@ async def upload_and_process_bill(
     db.commit()
     db.refresh(upload)
 
-    # Parallel execution: run Cloudinary upload and Gemini AI OCR simultaneously
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            future_cld = executor.submit(upload_image_to_cloudinary, save_path)
-            future_gemini = executor.submit(
-                analyze_image,
-                proc_bytes,
-                file.content_type or "image/jpeg",
-                upload_type
-            )
+        parsed_json, meta = analyze_image(
+            proc_bytes,
+            file.content_type or "image/jpeg",
+            upload_type
+        )
 
-            # Await Gemini AI result
-            parsed_json, meta = future_gemini.result()
-
-            # Process Cloudinary result if available
-            try:
-                cld_res = future_cld.result()
-                if cld_res and cld_res.get("secure_url"):
-                    stored_image_path = cld_res.get("secure_url")
-                    image_url = stored_image_path
-                    upload.image_path = stored_image_path
-            except Exception as cld_err:
-                print(f"Cloudinary background upload warning: {cld_err}")
-        
         # Format draft data
         if upload_type == "ledger":
             enriched = _enrich_draft(parsed_json, db)
@@ -183,12 +170,15 @@ async def upload_and_process_bill(
             # Single bill format to standard draft
             upload.page_date = parsed_json.get("invoice", {}).get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
             upload.draft_data = json.dumps(parsed_json)
-            
+
         upload.gemini_raw_response = json.dumps({"parsed": parsed_json, "meta": meta})
         upload.status = "needs_review"
         db.commit()
         db.refresh(upload)
-        
+
+        # Offload Cloudinary upload to background so user gets instant response
+        background_tasks.add_task(_bg_upload_to_cloudinary, upload.id, save_path)
+
         return {
             "id": upload.id,
             "status": upload.status,
@@ -197,7 +187,7 @@ async def upload_and_process_bill(
             "draft_data": json.loads(upload.draft_data),
             "meta": meta
         }
-        
+
     except Exception as e:
         upload.status = "failed"
         upload.error_message = str(e)
@@ -570,6 +560,319 @@ def confirm_upload_and_create_bills(
         "created_bills": created_bills,
         "skipped_rows": skipped_rows,
         "upload_status": "saved"
+    }
+
+
+def _bg_upload_to_cloudinary(upload_id: int, local_path: str):
+    """Background task: upload image to Cloudinary and update Upload + Bill image_path without blocking response."""
+    from app.core.database import SessionLocal
+    bg_db = SessionLocal()
+    try:
+        cld_res = upload_image_to_cloudinary(local_path)
+        secure_url = cld_res.get("secure_url") if cld_res else None
+        if secure_url:
+            u_rec = bg_db.query(Upload).filter(Upload.id == upload_id).first()
+            if u_rec:
+                u_rec.image_path = secure_url
+            bg_db.query(Bill).filter(Bill.upload_id == upload_id).update({"image_path": secure_url})
+            bg_db.commit()
+    except Exception as e:
+        print(f"Background Cloudinary upload warning (upload {upload_id}): {e}")
+    finally:
+        bg_db.close()
+
+
+@router.post("/quick-bill", response_model=Dict[str, Any])
+async def quick_bill_upload_and_extract(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Ultra-fast Single Bill image extraction (Plan 2):
+    - Expects client-compressed image; skips heavy server resize if already <= 350KB.
+    - Runs compact SINGLE_BILL_PROMPT via persistent HTTPS connection.
+    - Offloads Cloudinary upload to FastAPI BackgroundTasks.
+    - Returns items with direct qty * rate calculation for quick edit/confirm.
+    """
+    contents = await file.read()
+    if len(contents) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 15MB)")
+
+    img_hash = hashlib.sha256(contents).hexdigest()
+    safe_name = f"{uuid.uuid4()}_{file.filename or 'bill.jpg'}"
+    save_path = os.path.join(settings.UPLOAD_DIR, safe_name)
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    with open(save_path, "wb") as f:
+        f.write(contents)
+
+    # Skip PIL preprocessing if client already compressed it small
+    if len(contents) > 350_000:
+        proc_path = preprocess_image(save_path)
+        with open(proc_path, "rb") as pf:
+            proc_bytes = pf.read()
+    else:
+        proc_bytes = contents
+
+    upload = Upload(
+        upload_type="bill",
+        image_path=safe_name,
+        image_hash=img_hash,
+        status="processing"
+    )
+    db.add(upload)
+    db.commit()
+    db.refresh(upload)
+
+    try:
+        parsed_json, meta = analyze_image(
+            proc_bytes,
+            file.content_type or "image/jpeg",
+            upload_type="quick_bill"
+        )
+
+        # In-memory product matching (by product_code, column_code, or name)
+        active_prods = db.query(Product).filter(Product.is_active == True).all()
+        col_prod_map = _load_column_mappings(db)
+        prod_by_code = {p.product_code.strip().lower(): p for p in active_prods if p.product_code}
+        for c_code, c_prod in col_prod_map.items():
+            prod_by_code.setdefault(c_code.strip().lower(), c_prod)
+        prod_by_name = {p.name.strip().lower(): p for p in active_prods if p.name}
+
+        raw_items = parsed_json.get("items") or []
+        enriched_items = []
+        subtotal = 0.0
+
+        for idx, raw_it in enumerate(raw_items):
+            if not isinstance(raw_it, dict):
+                continue
+            p_raw = str(raw_it.get("product") or raw_it.get("description") or "Item").strip()
+            p_low = p_raw.lower()
+
+            matched_prod = prod_by_code.get(p_low) or prod_by_name.get(p_low)
+            if not matched_prod and p_low and p_low != "item":
+                for p in active_prods:
+                    pn = (p.name or "").strip().lower()
+                    if pn and (p_low in pn or pn in p_low):
+                        matched_prod = p
+                        break
+
+            try:
+                qty = float(raw_it.get("quantity") or 0)
+            except (ValueError, TypeError):
+                qty = 0.0
+            try:
+                rate = float(raw_it.get("rate") if raw_it.get("rate") is not None else (raw_it.get("unit_price") or 0))
+            except (ValueError, TypeError):
+                rate = 0.0
+            try:
+                conf = float(raw_it.get("confidence") or 0.95)
+            except (ValueError, TypeError):
+                conf = 0.95
+
+            amt = round(qty * rate, 2)
+            subtotal += amt
+
+            enriched_items.append({
+                "id": idx + 1,
+                "product_id": matched_prod.id if matched_prod else None,
+                "product_name": matched_prod.name if matched_prod else p_raw,
+                "product_raw": p_raw,
+                "unit": matched_prod.unit if matched_prod else "kg",
+                "quantity": qty,
+                "rate": rate,
+                "amount": amt,
+                "confidence": conf,
+            })
+
+        page_date = parsed_json.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        draft_payload = {
+            "upload_type": "bill",
+            "date": page_date,
+            "items": enriched_items,
+            "subtotal": round(subtotal, 2),
+        }
+
+        upload.page_date = page_date
+        upload.draft_data = json.dumps(draft_payload)
+        upload.gemini_raw_response = json.dumps({"parsed": parsed_json, "meta": meta})
+        upload.status = "needs_review"
+        db.commit()
+        db.refresh(upload)
+
+        # Offload Cloudinary upload to background so user gets instant response
+        background_tasks.add_task(_bg_upload_to_cloudinary, upload.id, save_path)
+
+        return {
+            "id": upload.id,
+            "status": upload.status,
+            "page_date": upload.page_date,
+            "image_url": f"/media/{safe_name}",
+            "draft_data": draft_payload,
+            "meta": meta,
+        }
+
+    except Exception as e:
+        upload.status = "failed"
+        upload.error_message = str(e)
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"Quick bill AI extraction error: {str(e)}")
+
+
+@router.post("/{upload_id}/confirm-bill")
+def confirm_quick_bill(
+    upload_id: int,
+    payload: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Create a directly PAID single bill from the reviewed/edited quick-bill items.
+    Customer name is optional (defaults to 'Walk-in / Cash Customer' when not on image).
+    """
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if not upload:
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+    raw_items = payload.get("items") or []
+    valid_items = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            qty = float(it.get("quantity") or 0)
+            rate = float(it.get("rate") or 0)
+        except (ValueError, TypeError):
+            continue
+        if qty <= 0 or rate < 0:
+            continue
+        amt = round(qty * rate, 2)
+        valid_items.append({
+            "product_id": it.get("product_id"),
+            "product_name": (it.get("product_name") or it.get("product_raw") or "Item").strip(),
+            "quantity": qty,
+            "rate": rate,
+            "amount": amt,
+            "confidence": float(it.get("confidence") or 1.0),
+            "tag": it.get("tag") or (None if it.get("product_id") else (it.get("product_name") or "Item")[:50]),
+        })
+
+    if not valid_items:
+        raise HTTPException(status_code=400, detail="At least one item with quantity > 0 is required.")
+
+    # Prevent duplicate bills on re-confirm
+    existing_bills = db.query(Bill).filter(Bill.upload_id == upload_id).all()
+    if existing_bills:
+        existing_bill_ids = [b.id for b in existing_bills]
+        db.query(PaymentInstallment).filter(PaymentInstallment.bill_id.in_(existing_bill_ids)).delete(synchronize_session=False)
+        db.query(BillItem).filter(BillItem.bill_id.in_(existing_bill_ids)).delete(synchronize_session=False)
+        db.query(Bill).filter(Bill.id.in_(existing_bill_ids)).delete(synchronize_session=False)
+        db.flush()
+
+    # Resolve customer (optional in quick-bill mode -> default Walk-in / Cash Customer)
+    customer_id = payload.get("customer_id")
+    customer = None
+    if customer_id:
+        customer = db.query(Customer).filter(Customer.id == int(customer_id)).first()
+    if not customer:
+        customer = db.query(Customer).filter(Customer.name.ilike("Walk-in / Cash Customer")).first()
+        if not customer:
+            phone_setting = db.query(AppSetting).filter(AppSetting.key == "default_customer_phone").first()
+            default_phone = phone_setting.value if phone_setting and phone_setting.value else "0000000000"
+            customer = Customer(name="Walk-in / Cash Customer", phone=default_phone, is_active=True)
+            db.add(customer)
+            db.flush()
+
+    bill_date = payload.get("bill_date") or upload.page_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    payment_method = payload.get("payment_method") or "Cash"
+    total_amt = round(sum(it["amount"] for it in valid_items), 2)
+    bill_no = f"BILL-{bill_date.replace('-', '')}-{str(uuid.uuid4())[:6].upper()}"
+
+    bill = Bill(
+        customer_id=customer.id,
+        bill_no=bill_no,
+        bill_date=bill_date,
+        total_amount=total_amt,
+        amount_paid=total_amt,
+        balance_due=0.0,
+        payment_status="paid",
+        payment_method=payment_method,
+        source="bill_ai",
+        upload_id=upload.id,
+        image_path=upload.image_path,
+        status="active"
+    )
+    db.add(bill)
+    db.flush()
+
+    for it in valid_items:
+        db.add(BillItem(
+            bill_id=bill.id,
+            product_id=it["product_id"],
+            quantity=it["quantity"],
+            rate=it["rate"],
+            amount=it["amount"],
+            tag=it["tag"],
+            confidence=it["confidence"],
+            raw_text=it["product_name"],
+        ))
+
+    db.add(PaymentInstallment(
+        bill_id=bill.id,
+        amount=total_amt,
+        payment_method=payment_method,
+        note="Direct paid quick bill",
+    ))
+
+    # Persist final edited draft
+    upload.page_date = bill_date
+    upload.draft_data = json.dumps({
+        "upload_type": "bill",
+        "date": bill_date,
+        "customer_id": customer.id,
+        "customer_name": customer.name,
+        "payment_method": payment_method,
+        "items": valid_items,
+        "subtotal": total_amt,
+    })
+    upload.status = "saved"
+    db.commit()
+
+    record_audit(
+        db=db,
+        action="quick_bill_confirmed",
+        entity_type="bill",
+        entity_id=str(bill.id),
+        user_id=current_user.id,
+        changes={
+            "bill_no": bill_no,
+            "customer": customer.name,
+            "total_amount": total_amt,
+            "payment_status": "paid",
+            "payment_method": payment_method,
+            "items_count": len(valid_items),
+        }
+    )
+
+    created_info = {
+        "bill_id": bill.id,
+        "bill_no": bill_no,
+        "customer_name": customer.name,
+        "total_amount": total_amt,
+        "amount_paid": total_amt,
+        "balance_due": 0.0,
+        "payment_status": "paid",
+        "payment_method": payment_method,
+        "items_count": len(valid_items),
+    }
+
+    return {
+        "message": f"Paid bill {bill_no} created successfully (₹{total_amt:,.2f}).",
+        "created_bills": [created_info],
+        "skipped_rows": [],
+        "bill": created_info,
+        "upload_status": "saved",
     }
 
 

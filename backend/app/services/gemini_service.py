@@ -1,8 +1,8 @@
 import json
 import base64
 import time
-import urllib.request
-import urllib.error
+import http.client
+import threading
 import logging
 from typing import Dict, Any, Tuple
 
@@ -11,9 +11,30 @@ from app.core.config import get_settings
 logger = logging.getLogger("gemini_analyzer")
 settings = get_settings()
 
+# Thread-local persistent HTTPS connections to reuse TCP+TLS sessions across Gemini calls
+_thread_local = threading.local()
+
+
+def _get_gemini_conn() -> http.client.HTTPSConnection:
+    conn = getattr(_thread_local, "gemini_conn", None)
+    if conn is None:
+        conn = http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=18)
+        _thread_local.gemini_conn = conn
+    return conn
+
+
+def _reset_gemini_conn():
+    conn = getattr(_thread_local, "gemini_conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _thread_local.gemini_conn = None
+
 MODELS = [
-    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
 ]
 
@@ -98,6 +119,21 @@ BILL_PROMPT = """Extract all bill details from this receipt or invoice image and
 }
 All numeric values must be floats. Return ONLY the raw JSON object."""
 
+SINGLE_BILL_PROMPT = """Extract ONLY product items (name/code, quantity, rate) from this single bill/slip image.
+Return ONLY valid JSON matching:
+{
+  "date": "YYYY-MM-DD or null",
+  "items": [
+    {"product": "item name or code", "quantity": 1.0, "rate": 0.0, "confidence": 0.95}
+  ]
+}
+Rules:
+- Image may be rotated; read along actual text lines.
+- Extract each line's product name/code, numeric quantity, and numeric rate.
+- If a line has rate and quantity only (no product name), set "product": "Item".
+- All quantity, rate, confidence must be numbers (float). Do NOT calculate totals.
+Return ONLY raw JSON."""
+
 
 def _clean_json(raw: str) -> Any:
     txt = raw.strip()
@@ -108,43 +144,64 @@ def _clean_json(raw: str) -> Any:
 
 
 def analyze_image(image_bytes: bytes, mime_type: str = "image/jpeg", upload_type: str = "ledger") -> Tuple[Dict, Dict]:
-    """Analyze a bill/ledger image using Gemini with key rotation and model fallback."""
+    """Analyze a bill/ledger image using Gemini with persistent HTTPS connection, key rotation, and model fallback."""
     api_keys = settings.gemini_api_keys
     if not api_keys:
         raise RuntimeError("No Gemini API keys configured in .env")
 
     img_b64 = base64.b64encode(image_bytes).decode("utf-8")
-    prompt = LEDGER_PROMPT if upload_type == "ledger" else BILL_PROMPT
+    if upload_type == "quick_bill":
+        prompt = SINGLE_BILL_PROMPT
+    elif upload_type == "ledger":
+        prompt = LEDGER_PROMPT
+    else:
+        prompt = BILL_PROMPT
+
     last_error = None
     start = time.time()
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime_type, "data": img_b64}}]}],
+        "generationConfig": {"response_mime_type": "application/json", "temperature": 0.1}
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
 
     for model in MODELS:
         for key_idx, api_key in enumerate(api_keys):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            payload = json.dumps({
-                "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime_type, "data": img_b64}}]}],
-                "generationConfig": {"response_mime_type": "application/json", "temperature": 0.1}
-            }).encode("utf-8")
-            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            path = f"/v1beta/models/{model}:generateContent?key={api_key}"
             try:
                 logger.info(f"Trying model={model}, key_idx={key_idx}")
-                with urllib.request.urlopen(req, timeout=35) as resp:
-                    data = json.loads(resp.read().decode())
-                    raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = _clean_json(raw_text)
-                    elapsed = round(time.time() - start, 2)
-                    logger.info(f"Success: model={model}, key_idx={key_idx}, elapsed={elapsed}s")
-                    return parsed, {"model": model, "key_index": key_idx, "elapsed_seconds": elapsed}
-            except urllib.error.HTTPError as e:
-                body = ""
-                try: body = e.read().decode()[:120]
-                except Exception: pass
-                logger.warning(f"HTTP {e.code} on {model}/key{key_idx}: {e.reason} {body}")
-                last_error = f"HTTP {e.code}: {e.reason}"
-                time.sleep(0.5)
+                conn = _get_gemini_conn()
+                try:
+                    conn.request("POST", path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                except (http.client.HTTPException, OSError):
+                    # Stale keep-alive socket; reset and retry once immediately
+                    _reset_gemini_conn()
+                    conn = _get_gemini_conn()
+                    conn.request("POST", path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+
+                resp_bytes = resp.read()
+                if resp.status >= 400:
+                    body = resp_bytes.decode("utf-8", errors="ignore")[:120]
+                    logger.warning(f"HTTP {resp.status} on {model}/key{key_idx}: {resp.reason} {body}")
+                    last_error = f"HTTP {resp.status}: {resp.reason}"
+                    # 503/502/504/500 are model/server-wide overloads — switch model immediately instead of retrying all keys
+                    if resp.status >= 500:
+                        break
+                    time.sleep(0.2)
+                    continue
+
+                data = json.loads(resp_bytes.decode("utf-8"))
+                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = _clean_json(raw_text)
+                elapsed = round(time.time() - start, 2)
+                logger.info(f"Success: model={model}, key_idx={key_idx}, elapsed={elapsed}s")
+                return parsed, {"model": model, "key_index": key_idx, "elapsed_seconds": elapsed}
             except Exception as e:
+                _reset_gemini_conn()
                 logger.warning(f"Error on {model}/key{key_idx}: {e}")
                 last_error = str(e)
-                time.sleep(0.5)
+                time.sleep(0.3)
 
     raise RuntimeError(f"All Gemini models and keys exhausted. Last error: {last_error}")
